@@ -2,10 +2,12 @@
 GRIDLOCK SENTINEL — Full Intelligence Pipeline
 Team Sun Thunders | Gridlock Hackathon 2.0 (Theme 1)
 
-Turns raw BTP parking-violation logs into the dashboard's three modules:
-  COMMAND   — hotspot detection (~140m grid), Congestion Impact, Enforcement Priority Score (EPS)
-  FORESIGHT — emerging-hotspot forecast (GradientBoosting, ~0.93 ROC-AUC backtested) + rising zones
+Turns raw BTP parking-violation logs into the dashboard's four modules:
+  COMMAND   — hotspot detection (~140m grid), Congestion Impact, Enforcement Priority Score (EPS),
+              + Getis-Ord Gi* statistically-significant hot-spots (on the ~370m heatmap grid)
+  FORESIGHT — emerging-hotspot early-warning (GradientBoosting, ~0.94 ROC-AUC, temporal backtest) + rising zones
   OFFENDERS — chronic-offender registry + city congestion-impact index
+  PATROL    — shortest-loop route optimiser (nearest-neighbour + 2-opt) over the priority zones
 
 Run:  pip install pandas scikit-learn ; python pipeline.py   (expects data_raw.csv)
 Out:  gridlock_data.js  (window.GRIDLOCK_DATA = {...})  → open index.html
@@ -138,10 +140,36 @@ def heatmap(df,Q=300):
     hm=df.groupby(['hl','hn']).size().reset_index(name='w')
     return [[round(float(x.hl),5),round(float(x.hn),5),int(x.w)] for x in hm.itertuples()]
 
+def getis_ord(hm,Q=300):
+    """Getis-Ord Gi* on the heatmap grid (queen contiguity, R=1, cell included).
+    Identifies cells where high violation counts cluster more than chance would predict.
+    Integer cell indices avoid 1/Q float drift. Returns significant HOT cells as
+    [lat, lon, confidence%, z] (one-sided, z >= 1.645)."""
+    cells={(int(round(r[0]*Q)),int(round(r[1]*Q))):r[2] for r in hm}
+    keys=list(cells.keys()); x=np.array([cells[k] for k in keys],dtype=float)
+    n=len(x); xbar=x.mean(); S=np.sqrt((x**2).sum()/n - xbar**2)
+    out=[]
+    for (la,lo) in keys:
+        wsum=0.0; wx=0.0
+        for da in(-1,0,1):
+            for db in(-1,0,1):
+                k=(la+da,lo+db)
+                if k in cells: wsum+=1; wx+=cells[k]
+        denom=S*np.sqrt((n*wsum - wsum**2)/(n-1))
+        if denom<=0: continue
+        z=(wx - xbar*wsum)/denom
+        if z>=1.645:                       # one-sided HOT spot only
+            conf=99 if z>=2.576 else(95 if z>=1.96 else 90)
+            out.append([round(la/Q,5),round(lo/Q,5),conf,round(float(z),1)])
+    out.sort(key=lambda r:-r[3])
+    return out
+
 if __name__=='__main__':
     df=load(); hs=hotspots(df)
-    bundle={'hotspots':hotspot_json(df,hs),'analytics':analytics(df,hs),'heatmap':heatmap(df),
-            'forecast':foresight(df,hs),'offenders':offenders(df),'impact':impact(df)}
+    hm=heatmap(df)
+    bundle={'hotspots':hotspot_json(df,hs),'analytics':analytics(df,hs),'heatmap':hm,
+            'forecast':foresight(df,hs),'offenders':offenders(df),'impact':impact(df),
+            'gistar':getis_ord(hm)}
     open('gridlock_data.js','w').write('window.GRIDLOCK_DATA='+json.dumps(bundle,separators=(',',':'))+';')
-    print(f"Done. {len(df):,} violations | {len(hs)} zones | forecast AUC {bundle['forecast']['auc']}")
-    print("Wrote gridlock_data.js — open index.html to view the 3-module dashboard.")
+    print(f"Done. {len(df):,} violations | {len(hs)} zones | forecast AUC {bundle['forecast']['auc']} | {len(bundle['gistar'])} Gi* hot-spots")
+    print("Wrote gridlock_data.js — open index.html to view the 4-module dashboard.")
